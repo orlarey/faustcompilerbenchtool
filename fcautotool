@@ -127,6 +127,7 @@ def read_book(dsp, want_prec="single"):
     ordering candidates in particular win in float and not in double."""
     path = os.environ.get("FCRECIPES", "fcrecipes.tsv")
     base = os.path.basename(dsp)
+    seen = set()          # the precisions this program IS in the book for
     try:
         for l in open(path):
             if l.startswith("#") or not l.strip():
@@ -134,14 +135,18 @@ def read_book(dsp, want_prec="single"):
             c = l.rstrip("\n").split("\t")
             if len(c) >= 4 and c[0] == base:
                 prec = c[4].strip() if len(c) >= 5 and c[4].strip() else "single"
-                if prec != want_prec:
-                    print(f"fcautotool: book recipe skipped: bred in {prec}, "
-                          f"electing in {want_prec}")
-                    return None
-                env = dict(kv.split("=", 1) for kv in c[3].split() if "=" in kv)
-                return c[2].split(), env
+                seen.add(prec)
+                # Scan on rather than give up here: a book holds one champion
+                # per (program, precision), so the wanted one may well sit
+                # below a line of the other precision.
+                if prec == want_prec:
+                    env = dict(kv.split("=", 1) for kv in c[3].split() if "=" in kv)
+                    return c[2].split(), env
     except FileNotFoundError:
         pass
+    if seen:
+        print(f"fcautotool: book recipe skipped: bred in "
+              f"{'/'.join(sorted(seen))}, electing in {want_prec}")
     return None
 
 def supported_jury(workdir):
