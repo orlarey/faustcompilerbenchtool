@@ -91,6 +91,15 @@ CAND = {
     "sn":    ["-selectn"],
     "gqsn":  ["-gatequiv", "-selectn"],
     "rp":    ["-rp"],
+    # the three-register-class fusion cost model (sources, master-dev-next
+    # a08fcd7f7). Pruned by capability detection on a faust that does not
+    # know -ls-regs3 / -ls-latency, so they cost nothing until it lands.
+    "r3R40": ["-ls-fuse", "-ls-latency", "4", "-ls-regs3", "-ls-R", "40", "-ls-load", "0"],
+    "r3R32": ["-ls-fuse", "-ls-latency", "4", "-ls-regs3", "-ls-R", "32", "-ls-load", "0"],
+    "r3R40k":["-fir", "-iirt", "-lsum",
+              "-ls-fuse", "-ls-latency", "4", "-ls-regs3", "-ls-R", "40", "-ls-load", "0"],
+    "r3R32k":["-fir", "-iirt", "-lsum",
+              "-ls-fuse", "-ls-latency", "4", "-ls-regs3", "-ls-R", "32", "-ls-load", "0"],
 }
 
 # reference candidates from the current C++ backend : always in the race, so
@@ -185,7 +194,8 @@ def shortlist(sig, jury):
     """The distilled layer-1 rules, intersected with what this faust supports."""
     n, r, st = sig["nodes"], sig["recmii"], sig["nstreams"]
     sel = sig.get("nselect", 0)
-    cand = ["df", "lb", "fu", "al", "fifu", "fibfu"]
+    cand = ["df", "lb", "fu", "al", "fifu", "fibfu",
+            "r3R40", "r3R32", "r3R40k", "r3R32k"]
     if n < 200 or sig.get("nalu", 0) > 0.9 * n:
         cand += ["fi"]
     if r >= 80:
