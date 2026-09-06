@@ -125,11 +125,13 @@ def flags_of(g, genes):
             fl += a
     return fl, env
 
+PN = []   # ["-pn", NAME] when --pn selects one entry point of a multi-entry file
+
 def build(dsp, tag, flags, env, workdir, share, double=False, cxxextra=None):
     body = os.path.join(workdir, f"{tag}.body.cpp")
     fopts = ["-double"] if double else []
     try:
-        r = subprocess.run([FAUST, "-lang", "ocpp", *fopts, *flags, "-I", os.path.dirname(os.path.abspath(dsp)) or ".", dsp, "-o", body],
+        r = subprocess.run([FAUST, *PN, "-lang", "ocpp", *fopts, *flags, "-I", os.path.dirname(os.path.abspath(dsp)) or ".", dsp, "-o", body],
                            env={**os.environ, **env}, capture_output=True, timeout=120)
     except subprocess.TimeoutExpired:
         return None  # a genome that does not compile in time fails, the run goes on
@@ -217,12 +219,32 @@ def main():
     ap.add_argument("--runs", type=int, default=2, help="flash runs per fitness (min kept)")
     ap.add_argument("--book", nargs="?", const="fcrecipes.tsv", default=None,
                     help="record the validated champion (default file: ./fcrecipes.tsv)")
+    ap.add_argument("--double", action="store_true",
+                    help="breed and time in double precision (faust -double, "
+                         "-DFAUSTFLOAT=double). Default is single, as it always "
+                         "was — and it is the SELECTION CRITERION that changes, "
+                         "not merely the numbers: on a 9x9 filter matrix the "
+                         "small-budget ordering measures 0.47 of the default in "
+                         "float and 0.99 in double, so a champion bred in one "
+                         "precision is not a champion for the other. The "
+                         "correctness gate has always been -double and stays so.")
+    ap.add_argument("--pn", metavar="NAME", default=None,
+                    help="breed for this entry point of the file instead of "
+                         "process (faust -pn NAME), as fcautotool does")
     ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
+    if a.pn:
+        PN[:] = ["-pn", a.pn]
 
     share = share_dir()
     print(f"fcgentool: faust = {FAUST}")
     print(f"fcgentool: c++ = {cxx_identity()} {' '.join(CXXFLAGS + ARCH_FLAGS)}")
+    # The precision belongs in the judge line beside the compiler and the faust:
+    # here it is the SELECTION CRITERION, so it decides which champion is bred,
+    # not only how fast it is said to be.
+    print(f"fcgentool: bred in {'double' if a.double else 'single'} precision"
+          + ("" if a.double else "  (--double to breed for a double build)")
+          + (f", entry point {a.pn}" if a.pn else ""))
     with tempfile.TemporaryDirectory(prefix="fcgen-probe-") as pd:
         genes = detect_genome(pd)
     if not genes:
@@ -252,7 +274,7 @@ def main():
         if key in cache:
             return cache[key]
         nev[0] += 1
-        binp = build(a.dsp, f"g{nev[0]}", fl, env, wd, share)
+        binp = build(a.dsp, f"g{nev[0]}", fl, env, wd, share, double=a.double)
         if binp:
             vals = [v for v in (run_once(binp) for _ in range(a.runs)) if v]
             fit = min(vals) if vals else float("inf")
@@ -353,20 +375,31 @@ def main():
                   "scale under the bench flags -- numerical blow-up)")
     if ok:
         envs = " ".join(f"{k}={v}" for k, v in sorted(env.items()))
-        print(f"CHAMPION VALID: {best:.3f} ns : {' '.join(fl)} {envs}")
+        print(f"CHAMPION VALID: {best:.3f} ns "
+              f"({'double' if a.double else 'single'} precision) : "
+              f"{' '.join(fl)} {envs}")
         if a.book:
             base = os.path.basename(a.dsp)
             lines = [l for l in open(a.book)] if os.path.exists(a.book) else [
                 "# fcgentool recipe book -- per-machine champions, injected by\n",
                 "# fcautotool as candidate 'bk' (correctness-gated at every use).\n",
                 "# basename\tdate\tflags\tenv\tprecision\n"]
-            lines = [l for l in lines if not l.startswith(base + "\t")]
+            def _other_precision(line):
+                """Keep this book line? Everything but THIS program in THIS
+                precision. A book holds one champion per (program, precision):
+                dropping the program's every line would erase the other
+                precision's recipe, and its loss would surface only as
+                fcautotool silently finding no 'bk' candidate."""
+                if not line.startswith(base + "\t"):
+                    return True
+                c = line.rstrip("\n").split("\t")
+                was = c[4].strip() if len(c) >= 5 and c[4].strip() else "single"
+                return was != prec
+            prec = "double" if a.double else "single"
+            lines = [l for l in lines if _other_precision(l)]
             # The precision the champion was bred and timed in: a recipe elected
             # in one precision is not a recipe for the other, and fcautotool
             # skips a recipe bred in the precision it is not electing in.
-            # fcgentool breeds in single today; when it gains a --double of its
-            # own, this is the line that follows it.
-            prec = "single"
             lines.append(f"{base}\t{datetime.date.today()}\t{' '.join(fl)}\t{envs or '-'}\t{prec}\n")
             with open(a.book, "w") as f:
                 f.writelines(lines)
