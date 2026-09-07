@@ -424,9 +424,21 @@ def main():
         # the backend is part of the option set : always spell it out
         opts = " ".join(cand_flags(name, jury))
         return f"-lang {cand_lang(name)} {opts}".strip()
+    shown = 0
     for name in sorted(built, key=lambda n: min(times[n]) if times[n] else 1e30):
         if times[name]:
             print(f"  {name:<8} {min(times[name]):8.4f} ns  ({label(name)})")
+            shown += 1
+        else:
+            # built, ran, and never returned a time : it used to vanish from the
+            # table and the ranking without a word, which is a field narrowed in
+            # silence -- the same fault as a shortlist that cannot propose a winner
+            print(f"  {name:<8}    no timing  ({label(name)}) -- built but every run failed")
+    # two quantities over the same universe, printed together : a reader can
+    # check the count against the rows above, and a wrong one must now be
+    # wrong twice in the same direction
+    print(f"  -- {shown} timed of {len(cands)} raced "
+          f"({len(cands) - len(built)} build failures, {len(built) - shown} without a timing)")
 
     # correctness gate, walked down the ranking ; each candidate is gated
     # against its OWN backend's default (legal reassociations differ across
