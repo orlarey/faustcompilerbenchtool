@@ -203,7 +203,12 @@ def shortlist(sig, jury):
     """The distilled layer-1 rules, intersected with what this faust supports."""
     n, r, st = sig["nodes"], sig["recmii"], sig["nstreams"]
     sel = sig.get("nselect", 0)
-    cand = ["df", "lb", "fu", "al", "fifu", "fibfu",
+    # fib and fibmx joined the base after the seven-family campaign of
+    # 2026-09-07 (175 programs, --full) : the rules had been distilled on the
+    # m grid alone, where neither ever wins, and on s/r/t/w/i/o/x they take 29
+    # elections out of 175. Without them the shortlist could not propose the
+    # winner for 20 % of that corpus, whatever the signature.
+    cand = ["df", "lb", "fu", "al", "fi", "fib", "fifu", "fibfu", "fibmx",
             "r3", "r3k", "r3s", "r3ks"]
     if n < 200 or sig.get("nalu", 0) > 0.9 * n:
         cand += ["fi"]
@@ -365,7 +370,8 @@ def main():
         sig = signature(a.dsp)
         if sig is not None:
             cands = shortlist(sig, jury)
-            print(f"fcautotool: shortlist by signature: {cands}")
+            print(f"fcautotool: shortlist by signature: {len(cands)}/{len(jury)} "
+                  f"of the supported jury (--full races them all): {cands}")
         else:
             print("fcautotool: no signature probe on this faust, racing the full supported jury")
     cands += [n for n in LANGCAND if n not in cands]  # the backend reference points
