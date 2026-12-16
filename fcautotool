@@ -13,7 +13,9 @@ warmup, alternating rounds, podium re-race, and a power gate (no verdict on
 battery). Correctness gate : the winner must reproduce the default
 compilation's impulse response (compiled -double) at the onset criterion --
 what matters is the FIRST divergence ; a wrong-but-fast candidate is
-disqualified and the next in line inherits.
+disqualified and the next in line inherits. When the faust has -im (inline
+single-precision sinf/cosf/tanhf), a float tier also compares each candidate,
+built as timed and fed noise, with its backend's default built -noim.
 
 Usage : fcautotool foo.dsp [--pn NAME] [-o foo.cpp] [--full] [--motion] [--rounds N] [--keep]
 The emitted file is the BARE faust output of the elected candidate (no
@@ -182,21 +184,47 @@ def supported_jury(workdir):
     tiny = os.path.join(workdir, "fcauto-probe.dsp")
     with open(tiny, "w") as f:
         f.write("process = _;\n")
-    jury, pruned = {}, {}
-    for name, flags in CAND.items():
+    def accepts(flags):
+        """(accepted, faust's stderr) for this flag set on the trivial program"""
         try:
             r = subprocess.run([FAUST, "-lang", "ocpp", *flags, tiny, "-o", os.devnull],
                                capture_output=True, text=True, timeout=30)
         except (OSError, subprocess.TimeoutExpired):
-            pruned[name] = "faust did not answer"
-            continue
+            return False, "faust did not answer"
         err = r.stderr or ""
-        if r.returncode == 0 and "unrecognized option" not in err:
+        return (r.returncode == 0 and "unrecognized option" not in err
+                and "ERROR" not in err), err
+    jury, pruned, known = {}, {}, {}
+    for name, flags in CAND.items():
+        ok, err = accepts(flags)
+        if ok:
             jury[name] = flags
-        else:
-            m = re.search(r'unrecognized option\(s\)\s*:\s*(.*)', err)
-            pruned[name] = m.group(1).strip() if m else (err.strip().splitlines() or ["refused"])[0][:60]
+            continue
+        # Name the flags this faust refuses, each tried alone with its
+        # arguments : an option it does not know is skipped by the parser and
+        # its argument then read as a file name ("cannot open file '4'" for
+        # -ls-latency 4), which says nothing of the flag at fault.
+        bad = []
+        for g in flag_groups(flags):
+            key = " ".join(g)
+            if key not in known:
+                known[key] = accepts(g)[0]
+            if not known[key]:
+                bad.append(g[0])
+        pruned[name] = (" ".join(bad) if bad
+                        else (err.strip().splitlines() or ["refused"])[0][:60])
     return jury, pruned
+
+def flag_groups(flags):
+    """['-ls-R', '40', '-lsum'] -> [['-ls-R', '40'], ['-lsum']] : an option
+    and the arguments that follow it"""
+    groups = []
+    for t in flags:
+        if t.startswith("-") and not re.fullmatch(r"-?\d+(\.\d+)?", t) or not groups:
+            groups.append([t])
+        else:
+            groups[-1].append(t)
+    return groups
 
 PN = []  # ["-pn", NAME] when an entry point other than process is elected
 
@@ -246,7 +274,7 @@ def shortlist(sig, jury, motion=False):
         cand += ["cs2b"]
     if sel >= 8:
         cand += ["lz", "gqlz", "t4", "sn", "gqsn"]
-    cand += ["noim", "nosl", "nofam"]
+    cand += ["noim", "nosl", "nofam", "noshs"]
     if motion:
         cand += ["nost"]
     return [c for c in dict.fromkeys(cand) if c in jury]
@@ -298,9 +326,10 @@ def run_once(binp):
     m = re.match(r"([0-9.]+)", r.stdout or "")
     return float(m.group(1)) if m else None
 
-def impulse(binp, n=60000):
+def impulse(binp, n=60000, noise=False):
     try:
-        r = subprocess.run([binp], env=dict(os.environ, FLASH_IR=str(n), **MOTION),
+        r = subprocess.run([binp], env=dict(os.environ, FLASH_IR=str(n), **MOTION,
+                                            **({"FLASH_NOISE": "1"} if noise else {})),
                            capture_output=True, text=True, timeout=900)
     except subprocess.TimeoutExpired:
         return None
@@ -352,6 +381,32 @@ def ir_equivalent(a, b, onset_tol=1e-11):
                 continue
             return d <= onset_tol * max(abs(fu), abs(fv), scale)
     return True
+
+def ir_rel_error(ref, b, window):
+    """RMS of (b - ref) over the first `window` frames, relative to the RMS
+    of ref ; None when the shapes differ or b has a nan/inf ref has not.
+    Float against float cannot use the onset criterion : two correct
+    single-precision programs differ by an ulp from the first sample, and the
+    onset criterion judges only that first divergence."""
+    la, lb = ref.splitlines()[:window], b.splitlines()[:window]
+    if len(la) != len(lb):
+        return None
+    num = den = 0.0
+    for x, y in zip(la, lb):
+        na, nb = NUMRE.findall(x), NUMRE.findall(y)
+        if len(na) != len(nb):
+            return None
+        for u, v in zip(na, nb):
+            bad_u = "nan" in u or "inf" in u
+            bad_v = "nan" in v or "inf" in v
+            if bad_v and not bad_u:
+                return None
+            if bad_u or bad_v:
+                continue
+            fu, fv = float(u), float(v)
+            num += (fv - fu) ** 2
+            den += fu * fu
+    return (num / den) ** 0.5 if den > 0 else 0.0
 
 def main():
     ap = argparse.ArgumentParser()
@@ -520,12 +575,54 @@ def main():
                       f"does not build or run under the bench flags ; strict tier only")
             refs[lang] = (strict, prod)
         return refs[lang]
+    # FLOAT tier, single-precision elections only, when this faust has -im
+    # (inline sinf/cosf/tanhf, on by default since 2.97, single precision
+    # only) : the two tiers above compile -double, where -im does nothing,
+    # so the inline math would never be checked. Here the candidate is built
+    # as it is timed (single precision, bench flags) and compared with its
+    # backend's default built the same way with -noim (libm), both fed the
+    # same noise (an impulse would show a waveshaper's tanh one sample), over
+    # the first FLOAT_WINDOW frames (before a chaotic program amplifies ulps into a
+    # different trajectory). This tier checks the defaults too : a backend's
+    # default is no longer its own reference for the inline math.
+    FLOAT_TOL, FLOAT_WINDOW = 1e-3, 4800
+    float_gate = (not a.double) and "noim" in jury
+    frefs = {}
+    def float_ok(name, lang):
+        if not float_gate:
+            return True
+        if lang not in frefs:
+            _, fbin, _ = build(a.dsp, f"gate-ref-{lang}-float", ["-noim"], workdir, share,
+                               lang=lang)
+            frefs[lang] = impulse(fbin, FLOAT_WINDOW, noise=True) if fbin else None
+            if frefs[lang] is None:
+                print(f"  GATE (float tier) unavailable for -lang {lang}: its default "
+                      f"with -noim does not build or run ; inline math NOT checked")
+        if frefs[lang] is None:
+            return True
+        flags = cand_flags(name, jury)
+        _, fbin, _ = build(a.dsp, f"gate-{name}-float", flags, workdir, share,
+                           lang=lang, env=cand_env(name))
+        ir = impulse(fbin, FLOAT_WINDOW, noise=True) if fbin else None
+        err = ir_rel_error(frefs[lang], ir, FLOAT_WINDOW) if ir else None
+        if err is None or err > FLOAT_TOL:
+            what = "nan/inf or no output" if err is None else f"relative RMS error {err:.3g}"
+            print(f"  {name}: DISQUALIFIED (float tier : {what} against -lang {lang} -noim "
+                  f"over {FLOAT_WINDOW} frames of noise, single precision, bench flags)")
+            return False
+        print(f"  {name}: float tier passed (relative RMS error {err:.2g} against "
+              f"-lang {lang} -noim over {FLOAT_WINDOW} frames of noise)")
+        return True
     best = None
     ungated = set()
     for name in ranked:
         lang = cand_lang(name)
         if not cand_flags(name, jury):
-            best = name  # a backend's default is its own reference
+            # a backend's default is its own reference, but for the inline
+            # math of the float tier
+            if not float_ok(name, lang):
+                continue
+            best = name
             break
         ref_strict, ref_prod = ref_ir_for(lang)
         if ref_strict is None:
@@ -552,6 +649,8 @@ def main():
                 print(f"  {name}: DISQUALIFIED (production tier : diverges beyond {LOOSE_TOL:g} "
                       f"of the signal's scale under the bench flags -- numerical blow-up)")
                 continue
+        if not float_ok(name, lang):
+            continue
         best = name
         break
     if best is None:

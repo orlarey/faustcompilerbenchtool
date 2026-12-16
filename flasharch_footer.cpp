@@ -14,6 +14,10 @@
 //                    and checkbox is PRESSED during the probe (FLASH_PRESS=0
 //                    releases them) : an instrument without its gate renders
 //                    silence, and a silent reference accepts any candidate.
+//                    FLASH_NOISE=1 feeds deterministic noise in [-1, 1) on
+//                    every input and every block instead of the impulse : a
+//                    waveshaper sees one non-zero sample of an impulse, and
+//                    its tanh is then never checked over its range.
 // Knobs (environment) : FLASH_COUNT (512), FLASH_WARM (400), FLASH_REPS (30),
 // FLASH_BLOCKS (200), FLASH_SPIN_MS (200), FLASH_SCRUB (0 KB), FLASH_PRESS (1
 // in the probe, 0 in the bench), FLASH_MOTION (0).
@@ -123,10 +127,20 @@ int main()
         for (int i = 0; i < nins; i++) {
             in[i][0] = FAUSTFLOAT(1);
         }
+        const bool noise = envInt("FLASH_NOISE", 0) != 0;
+        unsigned   nlcg  = 987654321u;
         int done = 0;
         while (done < irlen) {
             int n = (irlen - done < count) ? irlen - done : count;
             if (motion) ui.move(block++);
+            if (noise) {
+                for (int i = 0; i < nins; i++) {
+                    for (int j = 0; j < n; j++) {
+                        nlcg     = nlcg * 1664525u + 1013904223u;
+                        in[i][j] = FAUSTFLOAT(int(nlcg >> 9) % 65536 - 32768) / FAUSTFLOAT(32768);
+                    }
+                }
+            }
             d->compute(n, in, out);
             for (int j = 0; j < n; j++) {
                 for (int i = 0; i < nouts; i++) {
