@@ -15,7 +15,7 @@ compilation's impulse response (compiled -double) at the onset criterion --
 what matters is the FIRST divergence ; a wrong-but-fast candidate is
 disqualified and the next in line inherits.
 
-Usage : fcautotool foo.dsp [--pn NAME] [-o foo.cpp] [--full] [--rounds N] [--keep]
+Usage : fcautotool foo.dsp [--pn NAME] [-o foo.cpp] [--full] [--motion] [--rounds N] [--keep]
 The emitted file is the BARE faust output of the elected candidate (no
 architecture wrapper) : reuse it, or re-run faust with the printed options
 and your own architecture.
@@ -104,6 +104,18 @@ CAND = {
     "r3ks":  ["-fir", "-iirt", "-lsum",
               "-ls-fuse", "-ls-latency", "4", "-ls-regs3", "-ls-R", "40", "-ls-load", "0",
               "-ls-regstate"],
+    # Since faust 2.97 (the certification pipeline, master-dev 2026-10..12) the
+    # default compilation turns on a set of rewrites, each with a -no switch.
+    # The default candidate 'df' has them all on ; these candidates turn ONE
+    # off, so that an election can see a program where it costs time. Pruned
+    # by capability detection on an older faust.
+    "noim":  ["-noim"],            # inline sinf/cosf/tanhf (single precision) back to libm
+    "nosl":  ["-nosl"],            # long sums and long FIRs back to one chain
+    "nofam": ["-nofam"],           # no families of members (ocpp)
+    "noshs": ["-noshs"],           # no shared dense sums
+    # the settled regime and the call memo pay off while parameters rest and
+    # cost a test per block when they move : raced only under --motion
+    "nost":  ["-nost", "-nomc"],
 }
 
 # reference candidates from the current C++ backend : always in the race, so
@@ -170,16 +182,21 @@ def supported_jury(workdir):
     tiny = os.path.join(workdir, "fcauto-probe.dsp")
     with open(tiny, "w") as f:
         f.write("process = _;\n")
-    jury = {}
+    jury, pruned = {}, {}
     for name, flags in CAND.items():
         try:
             r = subprocess.run([FAUST, "-lang", "ocpp", *flags, tiny, "-o", os.devnull],
                                capture_output=True, text=True, timeout=30)
         except (OSError, subprocess.TimeoutExpired):
+            pruned[name] = "faust did not answer"
             continue
-        if r.returncode == 0 and "unrecognized option" not in (r.stderr or ""):
+        err = r.stderr or ""
+        if r.returncode == 0 and "unrecognized option" not in err:
             jury[name] = flags
-    return jury
+        else:
+            m = re.search(r'unrecognized option\(s\)\s*:\s*(.*)', err)
+            pruned[name] = m.group(1).strip() if m else (err.strip().splitlines() or ["refused"])[0][:60]
+    return jury, pruned
 
 PN = []  # ["-pn", NAME] when an entry point other than process is elected
 
@@ -199,8 +216,12 @@ def signature(dsp):
         return None
     return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", m.group(1))}
 
-def shortlist(sig, jury):
-    """The distilled layer-1 rules, intersected with what this faust supports."""
+def shortlist(sig, jury, motion=False):
+    """The distilled layer-1 rules, intersected with what this faust supports.
+    The rules were distilled in September 2026, before the certification
+    pipeline changed the normal form (and with it nodes and recmii) : the
+    one-switch-off candidates join the base unconditionally until they are
+    distilled again."""
     n, r, st = sig["nodes"], sig["recmii"], sig["nstreams"]
     sel = sig.get("nselect", 0)
     # fib and fibmx joined the base after the seven-family campaign of
@@ -225,6 +246,9 @@ def shortlist(sig, jury):
         cand += ["cs2b"]
     if sel >= 8:
         cand += ["lz", "gqlz", "t4", "sn", "gqsn"]
+    cand += ["noim", "nosl", "nofam"]
+    if motion:
+        cand += ["nost"]
     return [c for c in dict.fromkeys(cand) if c in jury]
 
 def build(dsp, name, flags, workdir, share, double=False, lang="ocpp", env=None, cxxextra=None):
@@ -263,9 +287,11 @@ def build(dsp, name, flags, workdir, share, double=False, lang="ocpp", env=None,
         return body, None, f"{os.path.basename(CXX)}: {why[:160]}"
     return body, binp, ""
 
+MOTION = {}  # {"FLASH_MOTION": "1"} under --motion, for the race and the probes alike
+
 def run_once(binp):
     try:
-        r = subprocess.run([binp], env=dict(os.environ, **FLASH_ENV),
+        r = subprocess.run([binp], env=dict(os.environ, **FLASH_ENV, **MOTION),
                            capture_output=True, text=True, timeout=900)
     except subprocess.TimeoutExpired:
         return None
@@ -274,7 +300,7 @@ def run_once(binp):
 
 def impulse(binp, n=60000):
     try:
-        r = subprocess.run([binp], env=dict(os.environ, FLASH_IR=str(n)),
+        r = subprocess.run([binp], env=dict(os.environ, FLASH_IR=str(n), **MOTION),
                            capture_output=True, text=True, timeout=900)
     except subprocess.TimeoutExpired:
         return None
@@ -345,31 +371,46 @@ def main():
                          "default in float and 0.95 in double, same binary, same "
                          "judge. An election run in one precision is not a recipe "
                          "for the other.")
+    ap.add_argument("--motion", action="store_true",
+                    help="move every slider and numerical entry a little at every block, in the "
+                         "race and in the correctness probes. By default the controls rest at "
+                         "their defaults: the settled regime and the call memo of faust 2.97 then "
+                         "always win, and an election made at rest is a best case. Under --motion "
+                         "the jury also races -nost -nomc.")
     ap.add_argument("--keep", action="store_true", help="keep the working directory")
     a = ap.parse_args()
     if a.pn:
         PN[:] = ["-pn", a.pn]
+    if a.motion:
+        MOTION["FLASH_MOTION"] = "1"
 
     t0 = time.time()
     share = share_dir()
     with tempfile.TemporaryDirectory(prefix="fcauto-probe-") as probedir:
-        jury = supported_jury(probedir)
+        jury, pruned = supported_jury(probedir)
     print(f"fcautotool: faust = {FAUST}")
     print(f"fcautotool: c++ = {cxx_identity()} {' '.join(CXXFLAGS + ARCH_FLAGS)}")
     # The precision belongs in the judge line beside the compiler and the faust:
     # it changes which candidate wins, not merely by how much.
     print(f"fcautotool: timed in {'double' if a.double else 'single'} precision"
           + ("" if a.double else "  (--double to elect for a double build)"))
+    print("fcautotool: controls " + ("MOVE at every block (--motion)" if a.motion
+                                     else "rest at their defaults  (--motion to move them)"))
     print(f"fcautotool: jury = {len(jury)}/{len(CAND)} candidates supported: {sorted(jury)}")
+    if pruned:
+        # a candidate this faust refuses leaves the race ; say which, and for
+        # which flag, rather than narrow the field in silence
+        print("fcautotool: pruned by this faust: "
+              + ", ".join(f"{n} ({why})" for n, why in sorted(pruned.items())))
     if len(jury) <= 1:
         print("fcautotool: this faust supports none of the optional candidates; "
               "only the default will be measured")
 
-    cands = sorted(jury)
+    cands = sorted(n for n in jury if a.motion or n != "nost")
     if not a.full:
         sig = signature(a.dsp)
         if sig is not None:
-            cands = shortlist(sig, jury)
+            cands = shortlist(sig, jury, a.motion)
             print(f"fcautotool: shortlist by signature: {len(cands)}/{len(jury)} "
                   f"of the supported jury (--full races them all): {cands}")
         else:
@@ -517,7 +558,7 @@ def main():
         best = "df" if "df" in built else ranked[0]
 
     print(f"fcautotool: winner {best} ({min(times[best]):.4f} ns/frame, "
-          f"{'double' if a.double else 'single'} precision) -- "
+          f"{'double' if a.double else 'single'} precision{', controls moving' if a.motion else ''}) -- "
           f"{label(best)}  [{time.time() - t0:.1f} s]")
     if a.output:
         shutil.copyfile(built[best][0], a.output)

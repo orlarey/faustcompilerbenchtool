@@ -16,7 +16,14 @@
 //                    silence, and a silent reference accepts any candidate.
 // Knobs (environment) : FLASH_COUNT (512), FLASH_WARM (400), FLASH_REPS (30),
 // FLASH_BLOCKS (200), FLASH_SPIN_MS (200), FLASH_SCRUB (0 KB), FLASH_PRESS (1
-// in the probe, 0 in the bench).
+// in the probe, 0 in the bench), FLASH_MOTION (0).
+// FLASH_MOTION=1 moves every slider and numerical entry before every block,
+// in the bench and in the probe alike : a triangle of 32 blocks, 5 % of the
+// control's range around its default. Controls at rest are the best case of a
+// compiler that skips the work of settled smoothers or memoizes calls whose
+// arguments do not change ; moving them measures the other case, and makes
+// the probe cross the transitions such a compiler must get right. The moves
+// are deterministic, so the default and a candidate see the same controls.
 
 #include <cstdio>
 #include <cstring>
@@ -36,27 +43,44 @@ static int envInt(const char* name, int dflt)
 // The old backend passes the initial value as the THIRD argument.
 struct SetDefaultUI : public UI {
     std::vector<std::pair<const char*, FAUSTFLOAT*>> bargraphs;  // the display zones, for the correctness probe
+    struct Control { FAUSTFLOAT* zone; double init, lo, hi; };
+    std::vector<Control> controls;  // sliders and numerical entries, moved under FLASH_MOTION
     FAUSTFLOAT press = 0;  // buttons and checkboxes : 1 = pressed (the probe), 0 = released (the bench)
+    void control(FAUSTFLOAT* z, FAUSTFLOAT init, FAUSTFLOAT lo, FAUSTFLOAT hi)
+    {
+        *z = init;
+        if (hi > lo) controls.push_back({z, double(init), double(lo), double(hi)});
+    }
+    // block k of the motion : a triangle of period 32 blocks, 5 % of the range
+    void move(long k)
+    {
+        long   p   = k % 32;
+        double tri = (p < 16 ? double(p) : double(32 - p)) / 8.0 - 1.0;  // -1 .. 1
+        for (auto& c : controls) {
+            double v = c.init + 0.05 * (c.hi - c.lo) * tri;
+            *c.zone  = FAUSTFLOAT(v < c.lo ? c.lo : (v > c.hi ? c.hi : v));
+        }
+    }
     void openTabBox(const char*) override {}
     void openHorizontalBox(const char*) override {}
     void openVerticalBox(const char*) override {}
     void closeBox() override {}
     void addButton(const char*, FAUSTFLOAT* z) override { *z = press; }
     void addCheckButton(const char*, FAUSTFLOAT* z) override { *z = press; }
-    void addVerticalSlider(const char*, FAUSTFLOAT* z, FAUSTFLOAT init, FAUSTFLOAT, FAUSTFLOAT,
+    void addVerticalSlider(const char*, FAUSTFLOAT* z, FAUSTFLOAT init, FAUSTFLOAT lo, FAUSTFLOAT hi,
                            FAUSTFLOAT) override
     {
-        *z = init;
+        control(z, init, lo, hi);
     }
-    void addHorizontalSlider(const char*, FAUSTFLOAT* z, FAUSTFLOAT init, FAUSTFLOAT, FAUSTFLOAT,
+    void addHorizontalSlider(const char*, FAUSTFLOAT* z, FAUSTFLOAT init, FAUSTFLOAT lo, FAUSTFLOAT hi,
                              FAUSTFLOAT) override
     {
-        *z = init;
+        control(z, init, lo, hi);
     }
-    void addNumEntry(const char*, FAUSTFLOAT* z, FAUSTFLOAT init, FAUSTFLOAT, FAUSTFLOAT,
+    void addNumEntry(const char*, FAUSTFLOAT* z, FAUSTFLOAT init, FAUSTFLOAT lo, FAUSTFLOAT hi,
                      FAUSTFLOAT) override
     {
-        *z = init;
+        control(z, init, lo, hi);
     }
     void addHorizontalBargraph(const char* l, FAUSTFLOAT* z, FAUSTFLOAT, FAUSTFLOAT) override { bargraphs.push_back({l, z}); }
     void addVerticalBargraph(const char* l, FAUSTFLOAT* z, FAUSTFLOAT, FAUSTFLOAT) override { bargraphs.push_back({l, z}); }
@@ -73,6 +97,8 @@ int main()
     const int blocks = envInt("FLASH_BLOCKS", 200);
     const int irlen  = envInt("FLASH_IR", 0);
     const long scrubKB = envInt("FLASH_SCRUB", 0);
+    const bool motion  = envInt("FLASH_MOTION", 0) != 0;
+    long       block   = 0;  // blocks computed so far, the clock of the motion
 
     FAUSTCLASS* d = new FAUSTCLASS();
     d->init(44100);
@@ -100,6 +126,7 @@ int main()
         int done = 0;
         while (done < irlen) {
             int n = (irlen - done < count) ? irlen - done : count;
+            if (motion) ui.move(block++);
             d->compute(n, in, out);
             for (int j = 0; j < n; j++) {
                 for (int i = 0; i < nouts; i++) {
@@ -161,6 +188,7 @@ int main()
         if (spin < 0) printf("%f", spin);  // keep the loop observable
     }
     for (int w = 0; w < warm; w++) {
+        if (motion) ui.move(block++);
         d->compute(count, in, out);
     }
 
@@ -172,6 +200,7 @@ int main()
             double sum = 0;
             for (int b = 0; b < blocks; b++) {
                 doScrub();
+                if (motion) ui.move(block++);
                 auto t0 = std::chrono::steady_clock::now();
                 d->compute(count, in, out);
                 auto t1 = std::chrono::steady_clock::now();
@@ -180,8 +209,17 @@ int main()
             ns = sum / (double(blocks) * double(count));
         } else {
             auto t0 = std::chrono::steady_clock::now();
-            for (int b = 0; b < blocks; b++) {
-                d->compute(count, in, out);
+            if (motion) {
+                // writing the zones is inside the timing : a few stores per
+                // 512-frame block, the price of a host that automates
+                for (int b = 0; b < blocks; b++) {
+                    ui.move(block++);
+                    d->compute(count, in, out);
+                }
+            } else {
+                for (int b = 0; b < blocks; b++) {
+                    d->compute(count, in, out);
+                }
             }
             auto t1 = std::chrono::steady_clock::now();
             ns = std::chrono::duration<double, std::nano>(t1 - t0).count() /
