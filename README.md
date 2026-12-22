@@ -8,6 +8,7 @@
 - A C++ toolchain (`clang++` is used by default; override with `CXX`)
 - `fcspilltool` and `fcspillgraph.py` require **clang** specifically (they rely on
   `-fsave-optimization-record`); they refuse gcc with an explicit message
+- `fcprofiletool` knows arm64 and x86-64, with a compiler that accepts GNU inline assembly (clang or gcc)
 - Python 3 for the helper scripts; `matplotlib` is optional for plotting
 - Write access to `/usr/local/bin` and `/usr/local/share` when installing system-wide
 
@@ -55,7 +56,7 @@ Assuming you have compiled `foo.dsp` into `foo.cpp`, the following tools are ava
 
 17. **`fcgentool foo.dsp [--book]`**: Where `fcautotool` elects among known candidates, `fcgentool` **breeds new combinations**: a genome of typed genes (scheduler, register/width budgets, fusion, splitting, staging, kernel recognition, selection family), pruned by the same capability detection, evolved by tournament selection, uniform crossover and mutation under the flash judge. Correctness is a hard constraint: the champion must reproduce the default's impulse response or is disqualified. Expect hours, on mains power. `--book` records the validated champion into `./fcrecipes.tsv` (or a given file) — per-machine data, re-judged by `fcautotool` at every use. **`--double` breeds and times in double precision**, and here that is the *selection criterion*, not just the reported numbers: two runs from the same seed in the two precisions converge on different champions, because the small-budget ordering measures 0.47 of the default in float and 0.99 in double. The correctness gate has always been `-double` and stays so. The book holds one champion per program **and per precision**, and `fcautotool` races only the one matching the precision it is electing in. `--pn NAME` breeds for one entry point of a multi-entry file, as in `fcautotool`. Hyper-parameters: `--pop --gens --seed --mut --elite --tourney --stall --runs`.
 
-18. **`fcprofiletool [-o profile.json]`**: Measures the **profile of a machine** for the scheduling models of the compiler: the reciprocal throughput and the latency of each operation and of each libm function, the loads and stores per cycle (M), the operations per cycle (U), the floating registers and the cost of a spill (R), in scalar code, in float and in double. The unit is the cycle, measured in the same run. Each value goes through an empty `asm` statement that pins it in a scalar register, so that the compiler can neither vectorize nor fold the kernels. `--cxx` and `--cxxflags` choose the judge, `--cpu N` pins the run (Linux). About 10 seconds, on a quiet machine: a sibling thread at work halves some throughputs.
+18. **`fcprofiletool [-o profile.json]`**: Measures the **profile of a machine**: what each operation and each libm function costs in cycles, the memory accesses and operations per cycle, the registers and the price of a spill. About 7 seconds. See [below](#fcprofiletool).
 
 ---
 
@@ -91,6 +92,9 @@ fcmultibench foo.cpp --runs 30 --stable-iters 1000 --format json --out foo.bench
 # Inspect correctness by impulse response
 fcplottool foo.cpp
 ./foo > foo.ir   # capture impulse response for plotting/diffing
+
+# Profile this machine: operation costs, memory accesses, registers, in cycles
+fcprofiletool -o my-machine.json
 ```
 
 ---
@@ -838,9 +842,71 @@ fcspillgraph.py "*.dsp" "-lang cpp" "-lang cpp -vec" --metric compute_stack
 
 ---
 
+### `fcprofiletool`
+
+**fcprofiletool** measures the profile of a machine, for the cost models of the Faust compiler (the R/U/M scheduling model). No compiler option reads the profile yet: today it serves to compare machines, and to check a model against measurements.
+
+#### Synopsis
+```bash
+fcprofiletool [--cxx CXX] [--cxxflags "..."] [--cpu N] [-o profile.json]
+```
+
+#### Options
+- `--cxx CXX`: the C++ compiler (default: `CXX`, then `clang++`)
+- `--cxxflags "..."`: its options (default: `-O3 -march=native -fno-fast-math -ffp-contract=fast -fno-math-errno -fno-trapping-math`)
+- `--cpu N`: pin the run to a core with `taskset` (Linux)
+- `--min-ms MS`, `--trials N`: the length of a measure (default 2 ms) and the number of trials, the shortest kept (default 15)
+- `-o FILE`: write the profile in JSON; the table is always printed
+- `--keep DIR`: keep the generated C++ program and its binary
+
+#### What it measures
+
+Everything is in cycles, for `double` and `float`, in scalar code. The cycle is measured in the same run, as the latency of an integer addition, so the result does not depend on the clock frequency.
+
+| Quantity | Meaning |
+|---|---|
+| throughput | cycles per operation when the operations are independent |
+| latency | cycles before the result can be read, in a chain |
+| M | loads, stores and load + store pairs per cycle, in the first-level cache |
+| U | operations per cycle, on a mix of floating additions and multiplications, integer additions and loads |
+| R | scalar floating registers of the instruction set selected by the flags (read, not measured) |
+| cycles per value beyond R | the price of a spill |
+
+The operations are the arithmetic ones (`add`, `mul`, `fma`, `div`, `sqrt`, `min`, `abs`, `floor`, `select`, int/float conversion) and 22 functions of the libm.
+
+#### Example
+
+On an Apple M1, with Apple clang 21 (extract):
+
+```
+# cycle 312.1 ps (3.20 GHz)
+quantity	double	float
+R, floating registers	32	32
+cycles per value beyond R	0.56	0.54
+U, operations per cycle	5.12	5.12
+M, loads per cycle	3.0	3.0
+M, stores per cycle	2.0	2.0
+
+operation	double, throughput	double, latency	float, throughput	float, latency
+add	0.266	3.0	0.266	3.0
+mul	0.266	4.0	0.266	4.0
+div	1.0	9.99	1.0	8.0
+sqrt	2.0	12.99	2.0	10.0
+```
+
+#### Notes
+- **Run it on a quiet machine.** Work on the other thread of the same core changes the frequency and some throughputs.
+- **A profile belongs to a machine and to its flags.** The same Zen 5 has 32 floating registers with AVX-512VL and 16 with `-march=x86-64-v3`.
+- **The costs are scalar.** Each value goes through an empty `asm` statement that pins it in a register, so the compiler can neither vectorize nor fold the kernels. Loops that the C++ compiler vectorizes have other throughputs.
+- **The cost of a function depends on its argument.** Each one is measured at a single point of its domain.
+- **The price of a spill depends on the compiler.** In this kernel, on Zen 5, it is about 0.4 cycle with clang and almost nothing with g++.
+
+---
+
 ## Workflow Recipes
 
 - **Validate a new Faust flag**: `fcexplorer.py` to generate variants → `fccomparetool` to ensure impulse responses stay identical → `fcbenchtool` to see if the change speeds up or slows down.
 - **Guard against regressions**: run `fcanalyze.py` with your standard configs to keep warnings/errors at zero, then `fcbenchgraph.py` to watch for performance drops across the whole corpus.
 - **Deep-dive a problematic DSP**: capture the impulse response with `fcplottool`, open a debug build with `fcdebugtool` in `gdb`, and inspect hot loops in `foo.s` produced by `fcasmtool`.
 - **Diagnose a slowdown as register pressure**: when `fcbenchtool` shows a regression, run `fcspilltool` on both variants and compare `compute_stack` first, then `compute_inner_max` to see whether the loop structure moved; scale it to a whole corpus with `fcspillgraph.py`. Neither replaces the timing — only `compute_stack` correlates with it, and then only moderately.
+- **Compare two machines, or two sets of flags**: run `fcprofiletool -o` on each and compare the tables. A division, a square root and the libm functions are what differ most.

@@ -42,6 +42,7 @@ Installs all tools to `/usr/local/bin` and support files to `/usr/local/share/fc
    fcanalyzetool foo.cpp  # Static analysis
    fcasmtool foo.cpp      # View assembly
    fcspilltool foo.cpp    # Register spill metrics for compute() (clang only)
+   fcprofiletool -o m.json # Profile of this machine: operation costs, accesses, registers, in cycles
    ```
 
 ### Python Tools
