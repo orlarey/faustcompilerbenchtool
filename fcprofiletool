@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""The profile of a machine for the scheduling models of the Faust compiler.
+
+fcprofiletool [--cxx clang++] [--cxxflags "..."] [--cpu N] [-o profile.json]
+
+Measures, in scalar code and for float and double, what the abstract machine R/U/M needs :
+
+- the cost of each operation, twice : its reciprocal throughput (independent operations, on
+  operands the compiler knows nothing about) and its latency (a chain, each operation reading the
+  result of the previous one) ;
+- M : the loads, the stores and the load + store pairs per cycle, in the first-level cache ;
+- U : the largest number of operations per cycle on a mix of floating additions and
+  multiplications, integer additions and loads ;
+- R : the number of scalar floating registers of the instruction set the flags select (32 on arm64
+  and with AVX-512VL, 16 on x86-64 otherwise), and the cost of a spill : n values are updated in
+  turn, and the cycles that each value beyond R adds are measured (0 when the processor hides the
+  store and the load).
+
+Each value goes through an empty asm statement that pins it in a scalar register : the compiler can
+neither vectorize the operations, nor fold them, nor reorder them across it. The unit is the cycle,
+measured in the same run as the latency of an integer addition. A cost is the smallest of the
+trials, the trials of all the kernels interleaved.
+"""
+import argparse
+import json
+import math
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+CONTRACT = "-O3 -march=native -fno-fast-math -ffp-contract=fast -fno-math-errno -fno-trapping-math"
+
+# name -> (the expression of x and y, a value of x, a value of y) ; the result feeds x in the chain,
+# brought back near the first x by the addition of a zero the compiler does not know (z) times it
+OPS = {
+    "add": ("x + y", 1.0, 1e-9), "mul": ("x * y", 1.0, 1.0000001), "fma": ("x * y + y", 0.5, 0.5),
+    "div": ("x / y", 1.0, 1.0000001), "sqrt": ("std::sqrt(x)", 1.7, 0), "min": ("(x < y) ? x : y", 1.0, 2.0),
+    "abs": ("std::fabs(x)", 1.3, 0), "floor": ("std::floor(x)", 1.3, 0),
+    "select": ("(x > y) ? T(0.5) : x", 0.7, 0.9), "f2i2f": ("T(int(x))", 3.0, 0),
+}
+FUNCS = {
+    "sin": 0.7, "cos": 0.7, "tan": 0.7, "asin": 0.4, "acos": 0.4, "atan": 0.7, "exp": 0.7, "log": 1.7, "log10": 1.7,
+    "exp2": 0.7, "sinh": 0.7, "cosh": 0.7, "tanh": 0.7, "asinh": 0.7, "acosh": 1.7, "atanh": 0.4, "rint": 1.3, "round": 1.3,
+}
+FUNCS2 = {"pow": (1.3, 0.7), "atan2": (0.7, 1.3), "fmod": (1.3, 0.75), "remainder": (1.3, 0.75)}
+for _f, _x in FUNCS.items():
+    OPS[_f] = (f"std::{_f}(x)", _x, 0)
+for _f, (_x, _y) in FUNCS2.items():
+    OPS[_f] = (f"std::{_f}(x, y)", _x, _y)
+CHAIN_BACK = set(FUNCS) | set(FUNCS2) | {"sqrt", "floor", "min", "select"}  # x is put back : x0 + z * f(x)
+
+HEAD = r"""
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#if defined(__x86_64__)
+#include <xmmintrin.h>
+#define FPREG "x"
+static void ftz() { _mm_setcsr(_mm_getcsr() | 0x8040); }
+#elif defined(__aarch64__)
+#define FPREG "w"
+static void ftz() { uint64_t f; __asm__ __volatile__("mrs %0, fpcr" : "=r"(f)); __asm__ __volatile__("msr fpcr, %0" : : "r"(f | (uint64_t(1) << 24))); }
+#else
+#error "fcprofiletool knows x86-64 and arm64"
+#endif
+template <class T> static inline __attribute__((always_inline)) void pin(T& v) { __asm__ __volatile__("" : "+" FPREG(v)); }
+static inline __attribute__((always_inline)) void pini(long& v) { __asm__ __volatile__("" : "+r"(v)); }
+static inline __attribute__((always_inline)) void clobber() { __asm__ __volatile__("" : : : "memory"); }
+static double now() { return double(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()); }
+typedef double (*Kernel)(long);  // runs n iterations, returns the number of operations of one
+struct Entry { const char* name; Kernel k; };
+alignas(64) static double gD[512]; alignas(64) static float gF[512]; alignas(64) static long gL[512];
+template <class T> static T* buf();
+template <> double* buf<double>() { return gD; }
+template <> float* buf<float>() { return gF; }
+"""
+
+
+def kernels():
+    out, names = [HEAD], []
+
+    def kernel(name, decl, body, ops):
+        ident = "k" + str(len(names))
+        out.append(f"static double {ident}(long n) {{\n{decl}\n  for (long i = 0; i < n; i++) {{\n{body}\n  }}\n  return {ops};\n}}")
+        names.append((name, ident))
+
+    kernel("cycle", "  long a = 1, b = 3; pini(b);", "  " + " ".join("a += b; pini(a);" for _ in range(32)), 32)
+    for T in ("double", "float"):
+        for op, (e, x0, y0) in OPS.items():
+            call = op in FUNCS or op in FUNCS2
+            nt, nl = (4, 4) if call else (16, 8)
+            head = f"  typedef {T} T; T x0 = T({x0!r}), y = T({y0!r}), z = 0; pin(x0); pin(y); pin(z);"
+            # throughput : the operand x is pinned before each operation, the result is consumed
+            body = " ".join(f"{{ T x = x0; pin(x); T r = {e}; pin(r); }}" for _ in range(nt))
+            kernel(f"{T} {op} throughput", head, "  " + body, nt)
+            if op in CHAIN_BACK:
+                # the chain adds one fused z * r + x0 : its latency is removed below
+                body = " ".join(f"{{ T r = {e}; pin(r); x = z * r + x0; pin(x); }}" for _ in range(nl))
+            else:
+                body = " ".join(f"{{ T r = {e}; pin(r); x = r; }}" for _ in range(nl))
+            kernel(f"{T} {op} latency", head + " T x = x0; pin(x);", "  " + body, nl)
+        # the values in registers : n accumulators, each multiplied and added in turn
+        for n in range(4, 41, 2):
+            decl = f"  typedef {T} T; T c = T(0.5), d = T(0.25); pin(c); pin(d);" + "".join(f" T v{j} = T({j}); pin(v{j});" for j in range(n))
+            kernel(f"{T} registers {n}", decl, "  " + " ".join(f"v{j} = v{j} * c + d; pin(v{j});" for j in range(n)), n)
+        kernel(f"{T} load", f"  {T}* p = buf<{T}>(); __asm__ __volatile__(\"\" : \"+r\"(p));",
+               "  clobber(); " + " ".join(f"{{ {T} v = p[{7 * j % 256}]; pin(v); }}" for j in range(16)), 16)
+        kernel(f"{T} store", f"  {T}* p = buf<{T}>(); {T} v = 1; pin(v); __asm__ __volatile__(\"\" : \"+r\"(p));",
+               "  " + " ".join(f"p[{17 * j % 256}] = v; clobber();" for j in range(16)), 16)
+        kernel(f"{T} load and store", f"  {T}* p = buf<{T}>(); __asm__ __volatile__(\"\" : \"+r\"(p));",
+               "  " + " ".join(f"{{ {T} v = p[{7 * j % 128}]; pin(v); p[{256 + 17 * j % 256}] = v; clobber(); }}" for j in range(16)), 16)
+        mix = " ".join(f"{{ T a = x, b = x; pin(a); a = a + y; pin(a); pin(b); b = b * y; pin(b); }} l{j % 4} += m; pini(l{j % 4});"
+                       f" {{ T v = p[{j * 5}]; pin(v); }}" for j in range(8))
+        kernel(f"{T} mix", f"  typedef {T} T; T x = 1, y = 2; pin(x); pin(y); long l0 = 0, l1 = 1, l2 = 2, l3 = 3, m = 5; pini(m);"
+               f" T* p = buf<T>(); __asm__ __volatile__(\"\" : \"+r\"(p));", "  clobber(); " + mix, 32)
+    kernel("int mul latency", "  long a = 1, b = 3; pini(b);", "  " + " ".join("a *= b; pini(a);" for _ in range(16)), 16)
+    kernel("int add throughput", "  long b = 3; pini(b);" + "".join(f" long a{j} = {j}; pini(a{j});" for j in range(8)),
+           "  " + " ".join(f"a{j % 8} += b; pini(a{j % 8});" for j in range(32)), 32)
+    out.append("static const Entry kEntries[] = {" + ", ".join(f'{{"{n}", {i}}}' for n, i in names) + "};")
+    out.append(r"""
+int main(int argc, char** argv)
+{
+    const double min_ns = std::atof(argv[1]) * 1e6;
+    const int trials = std::atoi(argv[2]);
+    const int N = int(sizeof(kEntries) / sizeof(kEntries[0]));
+    ftz();
+    double* best = new double[N]; long* iters = new long[N];
+    const double spin = now(); while (now() - spin < 2e8) {}  // wakes a performance core
+    for (int k = 0; k < N; k++) {
+        best[k] = 1e30; long n = 64; double t = 0;
+        for (;; n *= 2) { const double t0 = now(); kEntries[k].k(n); t = now() - t0; if (t > min_ns / 4) break; }
+        iters[k] = long(double(n) * min_ns / t) + 1;
+    }
+    for (int r = 0; r < trials; r++)
+        for (int k = 0; k < N; k++) {
+            const double t0 = now(); const double ops = kEntries[k].k(iters[k]); const double t = now() - t0;
+            const double c = t / (double(iters[k]) * ops);
+            if (c < best[k]) best[k] = c;
+        }
+#if defined(__x86_64__) && !defined(__AVX512VL__)
+    std::printf("registers\t16\n");
+#else
+    std::printf("registers\t32\n");
+#endif
+    for (int k = 0; k < N; k++) std::printf("%s\t%.6f\n", kEntries[k].name, best[k]);
+    return 0;
+}
+""")
+    return "\n".join(out)
+
+
+def run(cmd):
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if r.returncode != 0:
+        raise SystemExit(f"failed ({r.returncode}) : {' '.join(map(str, cmd))}\n{r.stderr[:3000]}")
+    return r.stdout
+
+
+def cpu_name():
+    try:
+        if sys.platform == "darwin":
+            return run(["sysctl", "-n", "machdep.cpu.brand_string"]).strip()
+        m = re.search(r"^model name\s*:\s*(.*)$", Path("/proc/cpuinfo").read_text(), re.M)
+        return m.group(1) if m else platform.processor()
+    except (OSError, SystemExit):
+        return platform.processor()
+
+
+def registers(ns, T, R):
+    """the cycles that each value beyond the R registers adds, on the curve of the time per update of n
+    values : flat from 16 values (the pipelines are full) while the values and the 2 constants fit"""
+    d = {int(k.rsplit(" ", 1)[1]): v / ns["cycle"] for k, v in ns.items() if k.startswith(f"{T} registers ")}
+    flat, top = min(d[n] for n in d if n >= 12), max(d)
+    return max(0.0, (d[top] - flat) * top / (top + 2 - R)), sorted(d.items())
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--cxx", default=os.environ.get("CXX", "clang++"))
+    ap.add_argument("--cxxflags", default=CONTRACT)
+    ap.add_argument("--cpu", help="taskset -c of the measure (Linux)")
+    ap.add_argument("--min-ms", type=float, default=2.0)
+    ap.add_argument("--trials", type=int, default=15)
+    ap.add_argument("-o", "--output", type=Path, help="the profile, in JSON")
+    ap.add_argument("--keep", type=Path, help="keep the program there")
+    ap.add_argument("--version", action="store_true")
+    args = ap.parse_args()
+    if args.version:
+        here = Path(__file__).resolve().parent / "fcversion"
+        print(run([str(here) if here.exists() else "fcversion", "fcprofiletool"]).strip())
+        return 0
+    work = args.keep or Path(tempfile.mkdtemp())
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "profile.cpp").write_text(kernels())
+    run([args.cxx, *args.cxxflags.split(), "-std=c++17", str(work / "profile.cpp"), "-o", str(work / "profile")])
+    cmd = [str(work / "profile"), str(args.min_ms), str(args.trials)]
+    if args.cpu:
+        cmd = ["taskset", "-c", args.cpu] + cmd
+    ns = {k: float(v) for k, v in (l.split("\t") for l in run(cmd).strip().splitlines())}
+    cyc = ns["cycle"]
+    prof = dict(cpu=cpu_name(), cxx=run([args.cxx, "--version"]).splitlines()[0], cxxflags=args.cxxflags, cycle_ns=cyc,
+                int_mul_latency=ns["int mul latency"] / cyc, int_add_per_cycle=cyc / ns["int add throughput"])
+    for T in ("double", "float"):
+        back = ns[f"{T} fma latency"]
+        ops = {}
+        for op in OPS:
+            lat = ns[f"{T} {op} latency"] - (back if op in CHAIN_BACK else 0)
+            ops[op] = dict(throughput=round(ns[f"{T} {op} throughput"] / cyc, 3), latency=round(lat / cyc, 2))
+        R = int(ns["registers"])
+        spill, curve = registers(ns, T, R)
+        prof[T] = dict(R=R, spill=round(spill, 2), U=round(cyc / ns[f"{T} mix"], 2), loads=round(cyc / ns[f"{T} load"], 2),
+                       stores=round(cyc / ns[f"{T} store"], 2), pairs=round(cyc / ns[f"{T} load and store"], 2),
+                       ops=ops, registers=[(n, round(v, 3)) for n, v in curve])
+    if args.output:
+        args.output.write_text(json.dumps(prof, indent=1) + "\n")
+    print(f"# {prof['cpu']} ; {prof['cxx']} ; {args.cxxflags}\n# cycle {cyc * 1000:.1f} ps ({1 / cyc:.2f} GHz)")
+    print("quantity\tdouble\tfloat")
+    for q, l in (("R", "R, floating registers"), ("spill", "cycles per value beyond R"), ("U", "U, operations per cycle"), ("loads", "M, loads per cycle"),
+                 ("stores", "M, stores per cycle"), ("pairs", "M, load + store pairs per cycle")):
+        print(f"{l}\t{prof['double'][q]}\t{prof['float'][q]}")
+    print("\noperation\tdouble, throughput\tdouble, latency\tfloat, throughput\tfloat, latency")
+    for op in OPS:
+        a, b = prof["double"]["ops"][op], prof["float"]["ops"][op]
+        print(f"{op}\t{a['throughput']}\t{a['latency']}\t{b['throughput']}\t{b['latency']}")
+    if not args.keep:
+        shutil.rmtree(work)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

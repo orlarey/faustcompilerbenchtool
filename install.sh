@@ -13,7 +13,7 @@ SHARE_DIR="/usr/local/share/fctool"
 mkdir -p "$SHARE_DIR"
 
 TOOLS="fcbenchtool fcmultibench fcplottool fccomparetool fcanalyzetool
-       fcdebugtool fcasmtool fcspilltool fcautotool fcgentool multifaust
+       fcdebugtool fcasmtool fcspilltool fcautotool fcgentool fcprofiletool multifaust
        fcversion fcexplorer.py fcbenchgraph.py fcanalyze.py fcoptimize.py
        fcspillgraph.py"
 
